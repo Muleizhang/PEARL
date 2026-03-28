@@ -278,10 +278,10 @@ class ClipMemory:
     def _get_query_embedding(self, query: str) -> np.ndarray:
         """
         Get the embedding for a query string.
-        
+
         Args:
             query: User query text
-            
+
         Returns:
             Query embedding vector
         """
@@ -289,17 +289,58 @@ class ClipMemory:
         request_data = {
             "inputs": [{"text": query}]
         }
-        
+
         try:
             api_url = f"{self.api_base_url}/get_embeddings"
             response = requests.post(api_url, json=request_data)
             response.raise_for_status()
-            
+
             result = response.json()
             embedding = result["embeddings"][0]  # Only one query, so use the first entry
-            
+
             return np.array(embedding)
-            
+
+        except requests.exceptions.RequestException as e:
+            print(f"API request error: {e}")
+            raise
+        except Exception as e:
+            print(f"Error while processing the response: {e}")
+            raise
+
+    def _get_media_embedding(self, media_path: str, media_type: str = "auto") -> np.ndarray:
+        """
+        Get the embedding for an image or video file.
+
+        Args:
+            media_path: Path to the image or video file
+            media_type: "image", "video", or "auto" (detect from extension)
+
+        Returns:
+            Media embedding vector
+        """
+        if media_type == "auto":
+            ext = Path(media_path).suffix.lower()
+            if ext in (".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv"):
+                media_type = "video"
+            elif ext in (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tiff"):
+                media_type = "image"
+            else:
+                raise ValueError(f"Cannot determine media type for extension '{ext}'; please specify media_type explicitly")
+
+        request_data = {
+            "inputs": [{media_type: media_path}]
+        }
+
+        try:
+            api_url = f"{self.api_base_url}/get_embeddings"
+            response = requests.post(api_url, json=request_data, timeout=300)
+            response.raise_for_status()
+
+            result = response.json()
+            embedding = result["embeddings"][0]
+
+            return np.array(embedding)
+
         except requests.exceptions.RequestException as e:
             print(f"API request error: {e}")
             raise
@@ -310,41 +351,107 @@ class ClipMemory:
     def search(self, query: str, top_k: int = 5) -> List[Dict]:
         """
         Search for the most relevant video clips given a text query.
-        
+
         Args:
             query: Query text
             top_k: Number of top results to return
-            
+
         Returns:
             A list containing clip information and similarity scores
         """
         embedding_type = "video embedding" if self.use_video_embedding else "text embedding"
-        
+
         print(f"\nQuery: {query}")
         print(f"Retrieval mode: {embedding_type}")
         print(f"Searching across {len(self.clips_data)} clip(s)...")
-        
+
         # Get the query embedding
         query_embedding = self._get_query_embedding(query)
-        
+
         # Compute similarity scores between the query and all clips
         # Matrix multiplication: query_embedding @ clip_embeddings.T
         similarity_scores = query_embedding @ self.clip_embeddings.T
-        
+
         # Attach similarity scores to clip metadata
         results = []
         for i, clip in enumerate(self.clips_data):
             result = clip.copy()
             result["similarity_score"] = float(similarity_scores[i])
             results.append(result)
-        
+
         # Sort by similarity score in descending order
         results.sort(key=lambda x: x["similarity_score"], reverse=True)
-        
+
         # Return the top-k results
         top_results = results[:top_k]
-        
+
         return top_results
+
+    def search_by_media(self, media_path: str, top_k: int = 5, media_type: str = "auto") -> List[Dict]:
+        """
+        Search for the most relevant video clips using a media file (image/video) as query.
+
+        Instead of converting the concept to a text description and then embedding the text,
+        this method directly uses the visual embedding of the concept's media file as the
+        query vector. This preserves visual information that text descriptions may lose.
+
+        Args:
+            media_path: Path to the image or video file to use as query
+            top_k: Number of top results to return
+            media_type: "image", "video", or "auto" (detect from extension)
+
+        Returns:
+            A list containing clip information and similarity scores
+        """
+        print(f"\nMedia query: {media_path}")
+        print(f"Searching across {len(self.clips_data)} clip(s)...")
+
+        # Get the media embedding directly
+        query_embedding = self._get_media_embedding(media_path, media_type=media_type)
+
+        # Compute similarity scores between the query and all clips
+        similarity_scores = query_embedding @ self.clip_embeddings.T
+
+        # Attach similarity scores to clip metadata
+        results = []
+        for i, clip in enumerate(self.clips_data):
+            result = clip.copy()
+            result["similarity_score"] = float(similarity_scores[i])
+            results.append(result)
+
+        # Sort by similarity score in descending order
+        results.sort(key=lambda x: x["similarity_score"], reverse=True)
+
+        # Return the top-k results
+        return results[:top_k]
+
+    def search_by_embedding(self, query_embedding: np.ndarray, top_k: int = 5) -> List[Dict]:
+        """
+        Search for the most relevant video clips using a precomputed embedding vector.
+
+        Args:
+            query_embedding: Precomputed embedding vector (1-D numpy array)
+            top_k: Number of top results to return
+
+        Returns:
+            A list containing clip information and similarity scores
+        """
+        print(f"\nSearching with precomputed embedding across {len(self.clips_data)} clip(s)...")
+
+        # Compute similarity scores between the query and all clips
+        similarity_scores = query_embedding @ self.clip_embeddings.T
+
+        # Attach similarity scores to clip metadata
+        results = []
+        for i, clip in enumerate(self.clips_data):
+            result = clip.copy()
+            result["similarity_score"] = float(similarity_scores[i])
+            results.append(result)
+
+        # Sort by similarity score in descending order
+        results.sort(key=lambda x: x["similarity_score"], reverse=True)
+
+        return results[:top_k]
     
     def print_search_results(self, results: List[Dict], show_full_path: bool = False):
         """

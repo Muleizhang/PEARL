@@ -8,11 +8,12 @@ import argparse
 from pathlib import Path
 from typing import List, Dict, Optional
 from openai import OpenAI
+import numpy as np
 
 from concept_database import ConceptDatabase
 from clip_memory import ClipMemory
 from utils import (
-    time_to_seconds, extract_concepts, extract_video_clip, 
+    time_to_seconds, extract_concepts, extract_video_clip,
     extract_question_without_options,
     evaluate_qa_results, print_evaluation_report,
     build_question_with_options, build_rotated_qa_item,
@@ -50,11 +51,12 @@ class VideoQAInference:
         output_dir: str = "./.cache/qa_output",
         clear_concept_db: bool = True,
         num_neighbor: int = 1,
-        enable_rotation: bool = True
+        enable_rotation: bool = True,
+        use_concept_embedding: bool = False
     ):
         """
         Initialize the inference system.
-        
+
         Args:
             annotation_path: Annotation file path used to extract concept definitions
             clips_info_path: Path to the clips metadata JSON file
@@ -68,6 +70,9 @@ class VideoQAInference:
             clear_concept_db: Whether to clear the concept database before insertion
             num_neighbor: Number of neighboring clips to include
             enable_rotation: Whether to enable option-rotation evaluation
+            use_concept_embedding: Whether to use concept media embeddings for retrieval
+                instead of text descriptions. When enabled, the concept's original
+                frame/clip is embedded directly and used as the query vector.
         """
         print("=" * 80)
         print("Initializing the video QA inference system...")
@@ -124,6 +129,10 @@ class VideoQAInference:
             if concept.get('concept_name', '') and concept.get('retrieval_description', '')
         }
 
+        # Store concept embedding mode flag
+        self.use_concept_embedding = use_concept_embedding
+        self.concept_embeddings = {}  # concept_name -> np.ndarray
+
         print("\n[2/3] Initializing clip memory system...")
         embeddings_cache_dir = annotation_cache_dir
         
@@ -136,6 +145,25 @@ class VideoQAInference:
             force_recompute=False
         )
         print(f"✓ Clip memory system loaded with {len(self.clip_memory.clips_data)} clip(s)")
+
+        # Precompute concept embeddings when concept embedding mode is enabled
+        if self.use_concept_embedding:
+            print("\n[2.5/3] Precomputing concept media embeddings...")
+            for concept in self.concept_db.data['concepts']:
+                concept_name = concept.get('concept_name', '')
+                media_path = concept.get('frame_path', '')
+                if not concept_name or not media_path:
+                    continue
+                # Resolve the media path
+                if not Path(media_path).is_absolute():
+                    media_path = str((Path(self.concept_db.db_path).parent / media_path).resolve())
+                try:
+                    embedding = self.clip_memory._get_media_embedding(media_path)
+                    self.concept_embeddings[concept_name] = embedding
+                    print(f"  ✓ Concept '{concept_name}' embedding computed")
+                except Exception as e:
+                    print(f"  ⚠ Failed to compute embedding for concept '{concept_name}': {e}")
+            print(f"✓ Computed embeddings for {len(self.concept_embeddings)} concept(s)")
 
         print("\n[3/3] Initializing model API...")
         self.client = OpenAI(
@@ -272,24 +300,58 @@ Requirements:
     ):
         """
         Retrieve relevant video clips for a question.
-        
+
+        When use_concept_embedding is enabled, concepts found in the question are
+        looked up in self.concept_embeddings. Their precomputed visual embeddings
+        are averaged into a single query vector, which is then used directly for
+        similarity search (bypassing text-based retrieval). This preserves visual
+        details that text descriptions might lose (e.g., a person who changes
+        clothing across scenes).
+
+        When use_concept_embedding is disabled (default), the original text-based
+        retrieval pipeline is used.
+
         Args:
             question: Question text
             max_time: Maximum time limit in HH:MM:SS format; only clips with end_time < max_time are searched
             top_k: Number of top relevant clips to return
-            
+
         Returns:
             List of clip information dicts
         """
-        query = extract_question_without_options(question).strip()
-        if self.concept_retrieval_map:
-            query = self.replace_concepts_with_descriptions(query)
+        # Determine whether to use concept embedding for this query
+        use_emb = False
+        concept_emb_query = None
+        if self.use_concept_embedding and self.concept_embeddings:
+            query_text = extract_question_without_options(question).strip()
+            concepts_in_query = extract_concepts(query_text)
+            matched_embeddings = [
+                self.concept_embeddings[name]
+                for name in concepts_in_query
+                if name in self.concept_embeddings
+            ]
+            if matched_embeddings:
+                # Average all matched concept embeddings into a single query vector
+                concept_emb_query = np.mean(matched_embeddings, axis=0)
+                # L2-normalize for cosine similarity
+                norm = np.linalg.norm(concept_emb_query)
+                if norm > 0:
+                    concept_emb_query = concept_emb_query / norm
+                use_emb = True
+                print(f"  Using concept embedding query ({len(matched_embeddings)} concept(s) matched)")
+
+        if not use_emb:
+            # Fallback to original text-based retrieval
+            query = extract_question_without_options(question).strip()
+            if self.concept_retrieval_map:
+                query = self.replace_concepts_with_descriptions(query)
+
         if max_time:
             max_seconds = time_to_seconds(max_time)
             original_clips_data = self.clip_memory.clips_data
             original_clip_embeddings = self.clip_memory.clip_embeddings
             filtered = [(i, clip) for i, clip in enumerate(original_clips_data) if clip['end_time'] < max_seconds]
-            
+
             if not filtered:
                 print(f"  ⚠ Warning: no clips were found before time {max_time}")
                 return []
@@ -297,12 +359,19 @@ Requirements:
             filtered_indices, filtered_clips = zip(*filtered)
             self.clip_memory.clips_data = filtered_clips
             self.clip_memory.clip_embeddings = original_clip_embeddings[list(filtered_indices)]
-            results = self.clip_memory.search(query, top_k=top_k)
+
+            if use_emb:
+                results = self.clip_memory.search_by_embedding(concept_emb_query, top_k=top_k)
+            else:
+                results = self.clip_memory.search(query, top_k=top_k)
 
             self.clip_memory.clips_data = original_clips_data
             self.clip_memory.clip_embeddings = original_clip_embeddings
         else:
-            results = self.clip_memory.search(query, top_k=top_k)
+            if use_emb:
+                results = self.clip_memory.search_by_embedding(concept_emb_query, top_k=top_k)
+            else:
+                results = self.clip_memory.search(query, top_k=top_k)
         return results
     
     def expand_clips_with_neighbors(self, retrieved_clips: List[Dict], current_clip_start_time: float = None) -> List[Dict]:
@@ -647,6 +716,12 @@ def parse_args():
         default="",
         help="GPU ID suffix used to separate temporary output directories across processes (default: empty)"
     )
+    parser.add_argument(
+        "--use_concept_embedding",
+        action="store_true",
+        default=False,
+        help="Use concept media embeddings (image/video) for retrieval instead of text descriptions"
+    )
     return parser.parse_args()
 
 def main():
@@ -678,7 +753,8 @@ def main():
         output_dir=str((project_root / ".cache" / "qa_output" / (f"qa_{output_path.name}" + (f"_gpu{args.gpu_id}" if args.gpu_id else ""))).resolve()),
         clear_concept_db=False,
         num_neighbor=args.num_neighbor,
-        enable_rotation=args.enable_rotation
+        enable_rotation=args.enable_rotation,
+        use_concept_embedding=args.use_concept_embedding
     )
 
     inference_system.process_annotation_file(
